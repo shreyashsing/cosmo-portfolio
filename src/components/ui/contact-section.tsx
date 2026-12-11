@@ -80,7 +80,7 @@ export default function ContactSection() {
 
       {/* Bottom logo stamp */}
       <div className="contact-logo" ref={logoRef}>
-        <img src="/Cosmodigi.png" alt="Cosmodigi" className="contact-logo__img" />
+        <img src="/TrueTalent.png" alt="True Talent" className="contact-logo__img" />
       </div>
     </section>
   );

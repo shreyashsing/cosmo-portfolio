@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useRef, useMemo, useState, useEffect } from 'react';
+import { useRef, useMemo, useState, useEffect, useLayoutEffect } from 'react';
 import { Canvas, useFrame } from '@react-three/fiber';
 import { useTexture } from '@react-three/drei';
 import * as THREE from 'three';
@@ -29,6 +29,10 @@ interface InfiniteGalleryProps {
 	style?: React.CSSProperties;
 	externalVelocity?: number;
 	scrollProgress?: number;
+	/** Read every frame instead of `scrollProgress`, so scroll never re-renders React. */
+	progressRef?: { current: number };
+	/** When false the render loop idles (the scene stays mounted). Defaults to true. */
+	active?: boolean;
 }
 
 interface PlaneData {
@@ -117,24 +121,15 @@ const createClothMaterial = () => {
 };
 
 function ImagePlane({
-	texture,
-	position,
-	scale,
+	geometry,
 	material,
+	onMesh,
 }: {
-	texture: THREE.Texture;
-	position: [number, number, number];
-	scale: [number, number, number];
+	geometry: THREE.BufferGeometry;
 	material: THREE.ShaderMaterial;
+	onMesh: (mesh: THREE.Mesh | null) => void;
 }) {
-	const meshRef = useRef<THREE.Mesh>(null);
 	const [isHovered, setIsHovered] = useState(false);
-
-	useEffect(() => {
-		if (material && texture) {
-			material.uniforms.map.value = texture;
-		}
-	}, [material, texture]);
 
 	useEffect(() => {
 		if (material?.uniforms) {
@@ -144,15 +139,12 @@ function ImagePlane({
 
 	return (
 		<mesh
-			ref={meshRef}
-			position={position}
-			scale={scale}
+			ref={onMesh}
+			geometry={geometry}
 			material={material}
 			onPointerEnter={() => setIsHovered(true)}
 			onPointerLeave={() => setIsHovered(false)}
-		>
-			<planeGeometry args={[1, 1, 32, 32]} />
-		</mesh>
+		/>
 	);
 }
 
@@ -169,11 +161,15 @@ function GalleryScene({
 		blurOut: { start: 0.9, end: 1.0 },
 		maxBlur: 3.0,
 	},
-	externalVelocity,
 	scrollProgress = 0,
-}: Omit<InfiniteGalleryProps, 'className' | 'style'>) {
-	const [scrollVelocity, setScrollVelocity] = useState(0);
-	const prevProgressRef = useRef(scrollProgress);
+	progressRef,
+}: Omit<InfiniteGalleryProps, 'className' | 'style' | 'active'>) {
+	// Velocity lives in a ref: the previous version called setState twice per
+	// frame, re-rendering the whole scene through React 60 times a second.
+	const velocityRef = useRef(0);
+	const readProgress = () => (progressRef ? progressRef.current : scrollProgress);
+	const prevProgressRef = useRef(readProgress());
+	const meshRefs = useRef<(THREE.Mesh | null)[]>([]);
 
 	const normalizedImages = useMemo(
 		() => images.map((img) => (typeof img === 'string' ? { src: img, alt: '' } : img)),
@@ -186,6 +182,10 @@ function GalleryScene({
 		() => Array.from({ length: visibleCount }, () => createClothMaterial()),
 		[visibleCount]
 	);
+
+	// One shared geometry instead of one per plane (identical shape).
+	const geometry = useMemo(() => new THREE.PlaneGeometry(1, 1, 32, 32), []);
+	useEffect(() => () => geometry.dispose(), [geometry]);
 
 	const spatialPositions = useMemo(() => {
 		const positions: { x: number; y: number }[] = [];
@@ -214,7 +214,25 @@ function GalleryScene({
 		}))
 	);
 
-	useEffect(() => {
+	// Push a plane's current data (position, texture, aspect scale) onto its mesh.
+	const syncMesh = (i: number) => {
+		const mesh = meshRefs.current[i];
+		const plane = planesData.current[i];
+		const material = materials[i];
+		if (!mesh || !plane || !material) return;
+
+		const texture = textures[plane.imageIndex];
+		if (texture && material.uniforms.map.value !== texture) {
+			material.uniforms.map.value = texture;
+		}
+		const img = texture?.image as HTMLImageElement | undefined;
+		const aspect = img ? img.width / img.height : 1;
+		if (aspect > 1) mesh.scale.set(2 * aspect, 2, 1);
+		else mesh.scale.set(2, 2 / aspect, 1);
+		mesh.position.set(plane.x, plane.y, plane.z - depthRange / 2);
+	};
+
+	useLayoutEffect(() => {
 		planesData.current = Array.from({ length: visibleCount }, (_, i) => ({
 			index: i,
 			z: visibleCount > 0 ? ((depthRange / Math.max(visibleCount, 1)) * i) % depthRange : 0,
@@ -222,18 +240,23 @@ function GalleryScene({
 			x: spatialPositions[i]?.x ?? 0,
 			y: spatialPositions[i]?.y ?? 0,
 		}));
-	}, [depthRange, spatialPositions, totalImages, visibleCount]);
+		for (let i = 0; i < visibleCount; i++) syncMesh(i);
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [depthRange, spatialPositions, totalImages, visibleCount, textures, materials]);
 
-	useFrame((state, delta) => {
+	useFrame((state, rawDelta) => {
+		// Cap delta so resuming after the loop was paused can't teleport planes.
+		const delta = Math.min(rawDelta, 0.1);
+
 		// Drive gallery movement from scroll progress delta
-		const progressDelta = scrollProgress - prevProgressRef.current;
-		prevProgressRef.current = scrollProgress;
+		const progress = readProgress();
+		const progressDelta = progress - prevProgressRef.current;
+		prevProgressRef.current = progress;
 
 		// Convert scroll delta to velocity (scale up for visible movement)
 		const scrollDrive = progressDelta * 80 * speed;
-		setScrollVelocity((prev) => prev + scrollDrive);
-
-		setScrollVelocity((prev) => prev * 0.92);
+		const scrollVelocity = (velocityRef.current + scrollDrive) * 0.92;
+		velocityRef.current = scrollVelocity;
 
 		const time = state.clock.getElapsedTime();
 		materials.forEach((material) => {
@@ -302,6 +325,12 @@ function GalleryScene({
 				material.uniforms.opacity.value = opacity;
 				material.uniforms.blurAmount.value = blur;
 			}
+
+			syncMesh(i);
+			// A fully transparent plane adds nothing to the image but still runs the
+			// 25-tap blur shader over its whole area: skip drawing it.
+			const mesh = meshRefs.current[i];
+			if (mesh) mesh.visible = opacity > 0;
 		});
 	});
 
@@ -309,25 +338,16 @@ function GalleryScene({
 
 	return (
 		<>
-			{planesData.current.map((plane, i) => {
-				const texture = textures[plane.imageIndex];
-				const material = materials[i];
-				if (!texture || !material) return null;
-				const worldZ = plane.z - depthRange / 2;
-				const img = texture.image as HTMLImageElement | undefined;
-				const aspect = img ? img.width / img.height : 1;
-				const scale: [number, number, number] = aspect > 1 ? [2 * aspect, 2, 1] : [2, 2 / aspect, 1];
-
-				return (
-					<ImagePlane
-						key={plane.index}
-						texture={texture}
-						position={[plane.x, plane.y, worldZ]}
-						scale={scale}
-						material={material}
-					/>
-				);
-			})}
+			{materials.map((material, i) => (
+				<ImagePlane
+					key={i}
+					geometry={geometry}
+					material={material}
+					onMesh={(mesh) => {
+						meshRefs.current[i] = mesh;
+					}}
+				/>
+			))}
 		</>
 	);
 }
@@ -345,14 +365,18 @@ export default function InfiniteGallery({
 		blurOut: { start: 0.4, end: 0.43 },
 		maxBlur: 8.0,
 	},
-		scrollProgress,
-		...rest
-	}: InfiniteGalleryProps) {
+	scrollProgress,
+	active = true,
+	...rest
+}: InfiniteGalleryProps) {
 	return (
 		<div className={className} style={style}>
 			<Canvas
 				camera={{ position: [0, 0, 0], fov: 55 }}
 				gl={{ antialias: true, alpha: false }}
+				// While hidden, render only on demand: the scene still mounts and
+				// uploads its textures/shaders once, but stops burning GPU every frame.
+				frameloop={active ? 'always' : 'demand'}
 			>
 				<GalleryScene
 					images={images}

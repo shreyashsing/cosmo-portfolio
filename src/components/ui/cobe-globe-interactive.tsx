@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useCallback, useState } from "react"
 import createGlobe from "cobe"
+import { observeVisibility } from "@/lib/offscreen"
 
 interface InteractiveMarker {
   id: string
@@ -72,7 +73,9 @@ export function GlobeInteractive({
     if (!canvasRef.current) return
     const canvas = canvasRef.current
     let globe: ReturnType<typeof createGlobe> | null = null
-    let animationId: number
+    let animationId = 0
+    let visible = false
+    let running = false
 
     let phi = 0
 
@@ -95,17 +98,40 @@ export function GlobeInteractive({
         arcWidth: 0.5, arcHeight: 0.25, opacity: 0.7,
       })
 
-      function animate() {
-        if (!isPausedRef.current) phi += speed
-        globe!.update({
-          phi: phi + phiOffsetRef.current + dragOffset.current.phi,
-          theta: 0.2 + thetaOffsetRef.current + dragOffset.current.theta,
-        })
-        animationId = requestAnimationFrame(animate)
-      }
-      animate()
+      // Render once so the globe is drawn even before it scrolls into view.
+      render()
+      if (visible) start()
       setTimeout(() => canvas && (canvas.style.opacity = "1"))
     }
+
+    function render() {
+      globe!.update({
+        phi: phi + phiOffsetRef.current + dragOffset.current.phi,
+        theta: 0.2 + thetaOffsetRef.current + dragOffset.current.theta,
+      })
+    }
+
+    function animate() {
+      if (!isPausedRef.current) phi += speed
+      render()
+      animationId = requestAnimationFrame(animate)
+    }
+
+    // The globe sits at the bottom of the page: only spin it while it's on screen.
+    function start() {
+      if (running || !globe) return
+      running = true
+      animationId = requestAnimationFrame(animate)
+    }
+    function stop() {
+      running = false
+      cancelAnimationFrame(animationId)
+    }
+    const stopObserving = observeVisibility(canvas, (v) => {
+      visible = v
+      if (v) start()
+      else stop()
+    })
 
     if (canvas.offsetWidth > 0) {
       init()
@@ -120,7 +146,8 @@ export function GlobeInteractive({
     }
 
     return () => {
-      if (animationId) cancelAnimationFrame(animationId)
+      stopObserving()
+      stop()
       if (globe) globe.destroy()
     }
   }, [markers, speed])

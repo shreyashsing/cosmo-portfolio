@@ -2,6 +2,7 @@ import { useRef, useEffect, useCallback, useState, Suspense } from 'react';
 import { gsap } from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import InfiniteGallery from './components/ui/gallery-3d';
+import { pauseVideosWhenOffscreen } from './lib/offscreen';
 import ServicesSection from './components/ui/services-section';
 import WorkSection, { WorkSectionHeader } from './components/ui/work-section';
 import SplineSection from './components/ui/spline-section';
@@ -20,6 +21,84 @@ const galleryImages = [
   { src: 'https://images.unsplash.com/photo-1446776811953-b23d57bd21aa?w=600&auto=format&fit=crop&q=60', alt: 'Space' },
 ];
 
+// Logo artwork: dark text on white. The hero canvas turns it into a mask.
+const LOGO_SRC = '/TrueTalent.png';
+// A point inside the bowl of the "a" in "Talent", as a fraction of the image size.
+const LOGO_HOLE_SEED = { x: 0.592, y: 0.802 };
+
+/**
+ * Finds the enclosed light region (a letter's counter) around a seed point in the
+ * logo's alpha data, where alpha = ink. Returns a punch-out image (alpha = how much
+ * to remove, soft at the anti-aliased edge), its centre, and `fit(rx, ry)`, which
+ * gives the half-size of the rectangle centred there, inside the hole, that needs
+ * the least zoom to cover a viewport reaching rx/ry from the centre.
+ */
+function findHole(data: ImageData, seedFx: number, seedFy: number) {
+  const { width: W, height: H, data: px } = data;
+  const ink = (i: number) => px[i * 4 + 3];
+  const sx = Math.round(seedFx * W);
+  const sy = Math.round(seedFy * H);
+  if (sx < 0 || sy < 0 || sx >= W || sy >= H || ink(sy * W + sx) >= 128) return null;
+
+  const inHole = new Uint8Array(W * H);
+  const stack = [sy * W + sx];
+  inHole[stack[0]] = 1;
+  let sumX = 0, sumY = 0, n = 0;
+  while (stack.length) {
+    const i = stack.pop()!;
+    const x = i % W, y = (i - x) / W;
+    sumX += x; sumY += y; n++;
+    if (x === 0 || y === 0 || x === W - 1 || y === H - 1) return null; // leaked out: not enclosed
+    for (const j of [i - 1, i + 1, i - W, i + W]) {
+      if (!inHole[j] && ink(j) < 128) { inHole[j] = 1; stack.push(j); }
+    }
+  }
+  const cx = Math.round(sumX / n);
+  const cy = Math.round(sumY / n);
+
+  // Punch-out image: the hole plus a 2px rim, removing as much as each pixel is light.
+  const image = new ImageData(W, H);
+  const out = image.data;
+  for (let i = 0; i < W * H; i++) {
+    if (!inHole[i]) continue;
+    const x = i % W, y = (i - x) / W;
+    for (let dy = -2; dy <= 2; dy++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        const xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
+        const j = yy * W + xx;
+        const a = 255 - ink(j);
+        if (a > out[j * 4 + 3]) out[j * 4 + 3] = a;
+      }
+    }
+  }
+
+  const run = (y: number) => { // half-width of the hole row y around cx
+    if (!inHole[y * W + cx]) return 0;
+    let l = cx, r = cx;
+    while (l > 0 && inHole[y * W + l - 1]) l--;
+    while (r < W - 1 && inHole[y * W + r + 1]) r++;
+    return Math.min(cx - l, r - cx);
+  };
+  // rows[d] = half-width that fits every row within ±d of cy
+  const rows: number[] = [];
+  let minRun = run(cy);
+  for (let d = 1; cy - d >= 0 && cy + d < H; d++) {
+    minRun = Math.min(minRun, run(cy - d), run(cy + d));
+    if (minRun <= 0) break;
+    rows[d] = minRun;
+  }
+  const fit = (rx: number, ry: number) => {
+    let best = { halfW: 1, halfH: 1, score: 0 };
+    rows.forEach((halfW, halfH) => {
+      const score = Math.min(halfW / rx, halfH / ry); // inverse of the zoom needed
+      if (score > best.score) best = { halfW, halfH, score };
+    });
+    return best;
+  };
+  return { image, cx, cy, fit };
+}
+
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const heroRef = useRef<HTMLDivElement>(null);
@@ -31,7 +110,13 @@ export default function App() {
   const behindTextRef = useRef<HTMLDivElement>(null);
   const behindPhotosRef = useRef<(HTMLDivElement | null)[]>([]);
   const textImgRef = useRef<HTMLImageElement | null>(null);
-  const [galleryProgress, setGalleryProgress] = useState(0);
+  // How far the logo must zoom so the letter's hole covers the whole viewport.
+  const maskScaleRef = useRef(50);
+  // Scroll progress for the gallery lives in a ref: storing it in state re-rendered
+  // the whole page (every section) on each scroll frame.
+  const galleryProgressRef = useRef(0);
+  // The WebGL tunnel only runs its render loop while it can be seen.
+  const [galleryActive, setGalleryActive] = useState(false);
   const preloaderRef = useRef<HTMLDivElement>(null);
   const serviceListRef = useRef<HTMLDivElement>(null);
   const isMobile = typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches;
@@ -140,17 +225,29 @@ export default function App() {
 
     ctx.drawImage(tmp, 0, 0, tmp.width, tmp.height, imgX, imgY, imgW, imgH);
 
-    // Punch out the "o" counter
-    const oCenterX = imgX + imgW * 0.2033;
-    const oCenterY = imgY + imgH * 0.527;
-    const oRadX = imgW * 0.045;
-    const oRadY = imgH * 0.22;
+    // Punch out the counter (hole) of the "a" in "Talent": flood-fill the light
+    // pixels enclosed by the letter, so the cut-out matches the glyph exactly.
+    const hole = findHole(id, LOGO_HOLE_SEED.x, LOGO_HOLE_SEED.y);
+    if (!hole) return;
 
+    const holeCanvas = document.createElement('canvas');
+    holeCanvas.width = tmp.width;
+    holeCanvas.height = tmp.height;
+    holeCanvas.getContext('2d')!.putImageData(hole.image, 0, 0);
     ctx.globalCompositeOperation = 'destination-out';
-    ctx.beginPath();
-    ctx.ellipse(oCenterX, oCenterY, oRadX, oRadY, 0, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.drawImage(holeCanvas, 0, 0, tmp.width, tmp.height, imgX, imgY, imgW, imgH);
     ctx.globalCompositeOperation = 'source-over';
+
+    // Zoom origin = centre of the hole; zoom far enough that the hole covers the screen.
+    const px = imgW / tmp.width; // CSS px per tmp-canvas pixel
+    const oCenterX = imgX + hole.cx * px;
+    const oCenterY = imgY + hole.cy * px;
+    const reachX = Math.max(oCenterX, w - oCenterX);
+    const reachY = Math.max(oCenterY, h - oCenterY);
+    const { score } = hole.fit(reachX / px, reachY / px);
+    // The original "o" filled the screen at ~42% of its final zoom (x50), so the rest
+    // of the zoom flew through the hole. Keep that same timing for this letter.
+    maskScaleRef.current = Math.max(50, (1 / score) * 2.4);
 
     // Set transform-origins
     const originX = `${(oCenterX / w) * 100}%`;
@@ -163,7 +260,7 @@ export default function App() {
   // ── Load text image ───────────────────────────────────
   useEffect(() => {
     const img = new Image();
-    img.src = '/Cosmodigi.png';
+    img.src = LOGO_SRC;
     img.onload = () => {
       textImgRef.current = img;
       drawMask();
@@ -189,6 +286,9 @@ export default function App() {
     return () => window.removeEventListener('resize', onResize);
   }, [drawMask]);
 
+  // ── Pause autoplaying videos while they are off screen ──
+  useEffect(() => pauseVideosWhenOffscreen(document), []);
+
   // ── GSAP scroll animation (desktop only) ──────────────
   useEffect(() => {
     if (isMobile) return;
@@ -202,6 +302,20 @@ export default function App() {
     if (!hero || !heroPin || !heroContent || !maskLayer || !tunnelLayer || !behind) return;
 
     const navItems = document.querySelectorAll('.corner-nav__item');
+    let navLight: boolean | null = null;
+
+    // Gallery is active while the scroll is in its phase (so it never misses scroll
+    // input) or while the scrubbed timeline still shows the tunnel.
+    let scrollInGallery = false;
+    let tunnelVisible = false;
+    let galleryOn = false;
+    const syncGalleryActive = () => {
+      const next = scrollInGallery || tunnelVisible;
+      if (next !== galleryOn) {
+        galleryOn = next;
+        setGalleryActive(next);
+      }
+    };
 
     gsap.set(behind, { yPercent: 100 });
     gsap.set(tunnelLayer, { opacity: 0 });
@@ -215,14 +329,25 @@ export default function App() {
         pin: heroPin,
         pinSpacing: false,
         anticipatePin: 1,
+        // The zoom scale depends on the logo's hole size, measured once the image loads.
+        invalidateOnRefresh: true,
         onUpdate(self) {
           const light = self.progress > 0.10;
-          navItems.forEach((el) => el.classList.toggle('is-light', light));
+          if (light !== navLight) {
+            navLight = light;
+            navItems.forEach((el) => el.classList.toggle('is-light', light));
+          }
           // Map gallery phase (0.18→0.74) to 0→1 for the gallery
           const p = self.progress;
           const galleryP = Math.max(0, Math.min(1, (p - 0.18) / (0.74 - 0.18)));
-          setGalleryProgress(galleryP);
+          galleryProgressRef.current = galleryP;
+          scrollInGallery = p >= 0.15 && p <= 0.80;
+          syncGalleryActive();
         },
+      },
+      onUpdate() {
+        tunnelVisible = Number(gsap.getProperty(tunnelLayer, 'opacity')) > 0;
+        syncGalleryActive();
       },
     });
 
@@ -235,7 +360,7 @@ export default function App() {
     }, 0);
 
     tl.to(maskLayer, {
-      scale: 50,
+      scale: () => maskScaleRef.current,
       duration: 0.20,
       ease: 'power2.in',
       force3D: true,
@@ -330,7 +455,7 @@ export default function App() {
       {/* Preloader */}
       <div className="preloader" ref={preloaderRef}>
         <div className="preloader__inner">
-          <span className="preloader__brand">Cosmodigi</span>
+          <span className="preloader__brand">True Talent</span>
           <div className="preloader__divider" />
           <div className="preloader__service-wrap">
             <div className="preloader__service-list" ref={serviceListRef}>
@@ -383,7 +508,7 @@ export default function App() {
               {/* Center text */}
               <div className="behind-text" ref={behindTextRef}>
                 <p className="behind-text__body">
-                  At <span className="behind-text__brand">Cosmodigi©</span> simplicity
+                  At <span className="behind-text__brand">True Talent©</span> simplicity
                   meets strategy to craft
                   bold, intuitive websites
                   that bring your vision
@@ -400,7 +525,7 @@ export default function App() {
             {/* Layer 2: Canvas mask */}
             <div className="hero__mask-layer" ref={maskLayerRef}>
               <canvas ref={canvasRef} className="hero__mask-canvas" />
-              <img src="/Cosmodigi.png" alt="Cosmodigi" className="hero__mask-img-mobile" />
+              <img src={LOGO_SRC} alt="True Talent" className="hero__mask-img-mobile" />
             </div>
 
             {/* Layer 2b: 3D Gallery Tunnel — always mounted so textures preload */}
@@ -414,12 +539,13 @@ export default function App() {
                   speed={1.2}
                   visibleCount={12}
                   className="h-full w-full"
-                  scrollProgress={galleryProgress}
+                  progressRef={galleryProgressRef}
+                  active={galleryActive}
                 />
                 {/* Overlay text */}
                 <div className="pointer-events-none absolute inset-0 flex items-center justify-center mix-blend-exclusion">
                   <h1 className="font-sans font-light tracking-wider text-4xl md:text-7xl text-white">
-                    Cosmodigi
+                    True Talent
                   </h1>
                 </div>
               </Suspense>
@@ -441,7 +567,7 @@ export default function App() {
         <section className="work-section-mobile" id="work-mobile">
           <div className="work-section-mobile__content">
             <p className="behind-text__body" style={{ fontSize: '1.5rem' }}>
-              At <span className="behind-text__brand">Cosmodigi&copy;</span> simplicity
+              At <span className="behind-text__brand">True Talent&copy;</span> simplicity
               meets strategy to craft
               bold, intuitive websites
               that bring your vision
@@ -449,7 +575,7 @@ export default function App() {
             </p>
             <div className="behind-text__cta" style={{ marginTop: '1.5rem' }}>
               <a href="#contact" className="behind-cta-btn">
-                contact me <span className="behind-cta-arrow">&nearr;</span>
+                contact me <span className="behind-cta-arrow">↗</span>
               </a>
             </div>
           </div>

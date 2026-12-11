@@ -215,6 +215,7 @@ export default function WorkSection() {
           <iframe
             src="https://www.youtube.com/embed/hF515-0Tduk"
             title="What is SEO? Search Engine Optimization Explained"
+            loading="lazy"
             allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
             allowFullScreen
           />
