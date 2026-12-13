@@ -18,8 +18,7 @@ interface GlobeInteractiveProps {
 }
 
 const defaultMarkers: InteractiveMarker[] = [
-  { id: "hq", location: [53.72, -1.86], name: "Halifax", users: 0 },
-  { id: "eu", location: [52.52, 13.41], name: "EU", users: 0 },
+  { id: "hq", location: [-25.27, 133.78], name: "Australia", users: 0 },
 ]
 
 export function GlobeInteractive({
@@ -77,7 +76,8 @@ export function GlobeInteractive({
     let visible = false
     let running = false
 
-    let phi = 0
+    // Start with Australia facing the viewer, tilted to show the southern hemisphere.
+    let phi = 2.38
 
     function init() {
       const width = canvas.offsetWidth
@@ -87,7 +87,7 @@ export function GlobeInteractive({
       globe = createGlobe(canvas, {
         devicePixelRatio: Math.min(window.devicePixelRatio || 1, 2),
         width, height: width,
-        phi: 0, theta: 0.2, dark: 0, diffuse: 1.5,
+        phi, theta: -0.35, dark: 0, diffuse: 1.5,
         mapSamples: 16000, mapBrightness: 10,
         baseColor: [1, 1, 1],
         markerColor: [0.1, 0.2, 0.45],
@@ -107,7 +107,7 @@ export function GlobeInteractive({
     function render() {
       globe!.update({
         phi: phi + phiOffsetRef.current + dragOffset.current.phi,
-        theta: 0.2 + thetaOffsetRef.current + dragOffset.current.theta,
+        theta: -0.35 + thetaOffsetRef.current + dragOffset.current.theta,
       })
     }
 
