@@ -40,26 +40,26 @@ export default function ContactSection() {
           <div className="contact-section__grid">
             <div className="contact-section__block">
               <h4 className="contact-section__label">Head Office</h4>
-              <p className="contact-section__value">West Yorkshire</p>
+              <p className="contact-section__value">Australia</p>
             </div>
 
             <div className="contact-section__block">
               <h4 className="contact-section__label">Email Support</h4>
               <a
-                href="mailto:cosmodigi24@gmail.com"
+                href="mailto:Kunal26mehra@gmail.com"
                 className="contact-section__value contact-section__link"
               >
-                cosmodigi24@gmail.com
+                Kunal26mehra@gmail.com
               </a>
             </div>
 
             <div className="contact-section__block">
               <h4 className="contact-section__label">Let's Talk</h4>
               <a
-                href="tel:+447384157785"
+                href="tel:+61408286651"
                 className="contact-section__value contact-section__link"
               >
-                +44 7384 157785
+                +61 408 286 651
               </a>
             </div>
 
